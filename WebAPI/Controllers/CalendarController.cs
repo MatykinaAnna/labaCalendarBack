@@ -23,7 +23,7 @@ namespace WebAPI.Controllers
             _context = context;
         }
 
-        // 1. Получить все события конкретного пользователя
+        // 1. Получить события (для обычного юзера — его личные, для admin — вообще все)
         [HttpGet("my-events")]
         public async Task<IActionResult> GetMyEvents()
         {
@@ -33,29 +33,78 @@ namespace WebAPI.Controllers
             var user = await _context.Users.FirstOrDefaultAsync(u => u.Login == userLogin);
             if (user == null) return NotFound("Пользователь не найден.");
 
-            // Загружаем события, где текущий пользователь есть в списке участников
-            var userEvents = await _context.Events
-                .Where(e => _context.Set<EventParticipant>().Any(ep => ep.EventId == e.Id && ep.UserId == user.Id))
+            // Проверяем, является ли пользователь администратором
+            bool isAdmin = user.Role == "admin";
+
+            List<Event> eventsToLoad;
+
+            if (isAdmin)
+            {
+                // Администратор: загружаем абсолютно все события из базы данных
+                eventsToLoad = await _context.Events.ToListAsync();
+            }
+            else
+            {
+                // Обычный пользователь: ищем ID только тех событий, где он есть в участниках
+                var userEventIds = await _context.Set<EventParticipant>()
+                    .Where(ep => ep.UserId == user.Id)
+                    .Select(ep => ep.EventId)
+                    .ToListAsync();
+
+                eventsToLoad = await _context.Events
+                    .Where(e => userEventIds.Contains(e.Id))
+                    .ToListAsync();
+            }
+
+            // Собираем ID всех выбранных событий, чтобы одним запросом достать их участников
+            var selectedEventIds = eventsToLoad.Select(e => e.Id).ToList();
+
+            // Загружаем всех участников для выбранных событий (id и login)
+            var allParticipants = await _context.Set<EventParticipant>()
+                .Where(ep => selectedEventIds.Contains(ep.EventId))
+                .Select(ep => new
+                {
+                    ep.EventId,
+                    ep.UserId,
+                    ep.User.Login
+                })
                 .ToListAsync();
 
-            var responseEvents = userEvents.AsEnumerable().Select(e => new
-            {
-                id = e.Id,
-                title = e.Title,
-                description = e.Description,
-                startDate = DateTime.SpecifyKind(e.StartDate, DateTimeKind.Utc).ToString("o"),
-                endDate = DateTime.SpecifyKind(e.EndDate, DateTimeKind.Utc).ToString("o"),
-                isRecurring = e.IsRecurring,
-                rRule = e.RRule,
-                creatorId = e.UserId,
-                isOwner = e.UserId == user.Id // Фронтенд скроет кнопку "Удалить" / "Редактировать" для чужих событий
+            // Формируем финальный ответ для фронтенда
+            var responseEvents = eventsToLoad.Select(e => {
+                // Фильтруем участников конкретно для этого события
+                var eventParts = allParticipants
+                    .Where(p => p.EventId == e.Id)
+                    .Select(p => new { id = p.UserId, login = p.Login })
+                    .ToList();
+
+                return new
+                {
+                    id = e.Id,
+                    title = e.Title,
+                    description = e.Description,
+                    startDate = DateTime.SpecifyKind(e.StartDate, DateTimeKind.Utc).ToString("o"),
+                    endDate = DateTime.SpecifyKind(e.EndDate, DateTimeKind.Utc).ToString("o"),
+                    isRecurring = e.IsRecurring,
+                    rRule = e.RRule,
+                    creatorId = e.UserId,
+
+                    // ПРАВА: Пользователь владеет событием ЛИБО он является администратором
+                    isOwner = e.UserId == user.Id || isAdmin,
+
+                    // Событие совместное, если участников больше одного
+                    isShared = eventParts.Count > 1,
+
+                    // Возвращаем список участников (или null, если оно индивидуальное)
+                    participants = eventParts.Count > 1 ? eventParts : null
+                };
             }).ToList();
 
             return Ok(responseEvents);
         }
 
 
-        // Одиночное или совместное с другими пользователями
+
         [HttpPost("create")]
         public async Task<IActionResult> CreateEvent([FromBody] EventDto model)
         {
@@ -76,31 +125,32 @@ namespace WebAPI.Controllers
                 RRule = model.RRule
             };
 
-            _context.Events.Add(newEvent);
-            await _context.SaveChangesAsync(); // Сохраняем, чтобы сгенерировался newEvent.Id
-
-            // Автоматически добавляем создателя в участники
+            // Создаем список участников и сразу связываем их через объект newEvent
             var participants = new List<EventParticipant>
             {
-                new EventParticipant { EventId = newEvent.Id, UserId = user.Id }
+                new EventParticipant { Event = newEvent, UserId = user.Id }
             };
 
-            // Добавляем приглашенных коллег (если они переданы во фронтенде)
+            // Добавляем приглашенных коллег
             if (model.ParticipantIds != null && model.ParticipantIds.Count > 0)
             {
                 var uniqueIds = model.ParticipantIds.Where(id => id != user.Id).Distinct();
                 foreach (var pId in uniqueIds)
                 {
-                    participants.Add(new EventParticipant { EventId = newEvent.Id, UserId = pId });
+                    participants.Add(new EventParticipant { Event = newEvent, UserId = pId });
                 }
             }
 
+            // Добавляем все объекты в контекст. Сам newEvent добавится автоматически,
+            // так как он привязан к каждому участнику.
             _context.Set<EventParticipant>().AddRange(participants);
+
+            // Один единственный вызов: если что-то пойдет не так, база данных не изменится вообще
             await _context.SaveChangesAsync();
 
             var response = new
             {
-                id = newEvent.Id,
+                id = newEvent.Id, // Здесь ID уже гарантированно сгенерирован базой данных
                 title = newEvent.Title,
                 description = newEvent.Description,
                 startDate = newEvent.StartDate.ToString("o"),
@@ -173,7 +223,7 @@ namespace WebAPI.Controllers
             return Ok(response);
         }
 
-        // 4. Удалить событие
+        // 4. Удалить событие (Доступно автору или администратору)
         [HttpDelete("delete/{id}")]
         public async Task<IActionResult> DeleteEvent(int id)
         {
@@ -185,18 +235,20 @@ namespace WebAPI.Controllers
             var existingEvent = await _context.Events.FirstOrDefaultAsync(e => e.Id == id);
             if (existingEvent == null) return NotFound("Событие не найдено.");
 
-            // Проверяем, является ли пользователь создателем
-            if (existingEvent.UserId != user.Id)
+            // ПРОВЕРКА ПРАВ: Удалять может только создатель ЛИБО администратор
+            bool isAdmin = user.Role == "admin";
+            if (existingEvent.UserId != user.Id && !isAdmin)
             {
-                return Forbid("Вы не можете удалить это событие, так как не являетесь его создателем.");
+                return Forbid("Вы не можете удалить это событие, так как не являетесь его создателем или администратором.");
             }
 
             // При удалении события благодаря Cascade Delete удалятся и записи из EventParticipants
             _context.Events.Remove(existingEvent);
             await _context.SaveChangesAsync();
 
-            return Ok(new { message = "Совместное событие успешно удалено для всех участников." });
+            return Ok(new { message = "Событие успешно удалено." });
         }
+
 
         // Получить список всех пользователей системы для приглашения
         [HttpGet("available-users")]

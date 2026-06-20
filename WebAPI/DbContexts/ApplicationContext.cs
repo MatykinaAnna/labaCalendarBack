@@ -34,7 +34,6 @@ namespace WebAPI.DbContexts
         {
             base.OnModelCreating(modelBuilder);
 
-            // Добавьте эту строку, чтобы EF Core знал о новой таблице
             modelBuilder.Entity<EventParticipant>()
                 .ToTable("EventParticipants")
                 .HasKey(ep => new { ep.EventId, ep.UserId });
